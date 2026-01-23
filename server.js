@@ -409,7 +409,7 @@ body { padding-top: 70px; }
         </div>
         <p class="mb-4"><a href="https://calendly.com/jandtaccounting/30min" target="_blank">Schedule an Initial 30-Minute Consultation with us</a></a></p>
         <p class="mb-4">Email Us: <b><a href="mailto:help@jandtaccounting.com">help@jandtaccounting.com</a></b></p>
-        <p class="mb-4">Call Us: <b>951-409-3081</b></p>
+        <p class="mb-4">Call Us: <b>435-233-2925 (Inside Utah) 951-409-3081 (Nationwide)</b></p>
         <div class="container mt-4">
           <form id="contact-form">
             <div class="mb-3">
@@ -475,7 +475,7 @@ body { padding-top: 70px; }
           <p>If you are sending us information via UPS or FedEx, please contact us for an alternative address.</p>
         </div>
         <p class="mb-4">Email Us: <b><a href="mailto:help@jandtaccounting.com">help@jandtaccounting.com</a></b></p>
-        <p class="mb-4">Call Us: <b>951-409-3081</b></p>
+        <p class="mb-4">Call Us: <b>435-233-2925 (Inside Utah) 951-409-3081 (Nationwide)</b></p>
 	<h3>Log in to your Tax Dome account here</h3>
         <p class="mb-4"><a href="https://jtaccountingservicesllc.taxdome.com/" target="_blank">J&amp;T Accounting Services TaxDome Site</a></p>
 	<h4>For Monthly Bookkeeping and CFO Advisory Clients</h4>
