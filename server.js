@@ -7,6 +7,7 @@ const helmet = require('helmet');
 const { RateLimiterMemory } = require('rate-limiter-flexible');
 const multer = require('multer');
 const path = require('path');
+const fs = require('fs');
 const nodemailer = require('nodemailer');
 const mongoose = require('mongoose');
 const crypto = require('crypto');
@@ -202,17 +203,10 @@ const rateLimiter = new RateLimiterMemory({
 const contactLimiter = new RateLimiterMemory({ points: 5, duration: 600 });
 const signupLimiter = new RateLimiterMemory({ points: 10, duration: 600 });
 const trackLimiter = new RateLimiterMemory({ points: 60, duration: 60 });
-// Configure Multer for file uploads
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => {
-    cb(null, 'uploads/forms'); // Storage folder
-  },
-  filename: (req, file, cb) => {
-    cb(null, Date.now() + path.extname(file.originalname)); // Unique filename
-  }
-});
+// Uploaded forms are stored in MongoDB (GridFS bucket "formfiles"), because Render's disk is wiped on every deploy.
+// Files in uploads/forms are still served as a fallback for local copies.
 const upload = multer({
-  storage: storage,
+  storage: multer.memoryStorage(),
   fileFilter: (req, file, cb) => {
   if (file.mimetype === 'application/pdf' || file.mimetype === 'application/vnd.ms-excel' || file.mimetype === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') {
     cb(null, true);
@@ -222,11 +216,45 @@ const upload = multer({
 },
   limits: { fileSize: 12 * 1024 * 1024 } // 12MB limit
 });
-app.use('/forms', (req, res, next) => {
-  if (req.session.captchaVerified || req.session.authenticated) {
-    express.static('uploads/forms')(req, res, next);
-  } else {
-    res.status(403).send('Verification required');
+function formBucket() {
+  return new mongoose.mongo.GridFSBucket(mongoose.connection.db, { bucketName: 'formfiles' });
+}
+async function storeFormFile(file) {
+  const filename = Date.now() + path.extname(file.originalname).toLowerCase();
+  await new Promise((resolve, reject) => {
+    const stream = formBucket().openUploadStream(filename, { metadata: { contentType: file.mimetype, originalName: file.originalname } });
+    stream.on('finish', resolve).on('error', reject);
+    stream.end(file.buffer);
+  });
+  return filename;
+}
+async function deleteFormFile(filename) {
+  if (!filename) return;
+  const bucket = formBucket();
+  for (const f of await bucket.find({ filename }).toArray()) await bucket.delete(f._id);
+  const diskPath = path.join(__dirname, 'uploads/forms', path.basename(filename));
+  if (fs.existsSync(diskPath)) fs.unlinkSync(diskPath);
+}
+// Filenames that have a stored file, to flag forms whose file is missing
+async function storedFormFiles() {
+  const names = new Set((await formBucket().find({}, { projection: { filename: 1 } }).toArray()).map(f => f.filename));
+  try { fs.readdirSync(path.join(__dirname, 'uploads/forms')).forEach(n => names.add(n)); } catch (e) {}
+  return names;
+}
+app.get('/forms/:filename', async (req, res, next) => {
+  if (!req.session.captchaVerified && !req.session.authenticated) return res.status(403).send('Verification required');
+  const filename = path.basename(req.params.filename);
+  try {
+    const [file] = await formBucket().find({ filename }).sort({ uploadDate: -1 }).limit(1).toArray();
+    if (!file) {
+      const diskPath = path.join(__dirname, 'uploads/forms', filename);
+      return fs.existsSync(diskPath) ? res.sendFile(diskPath) : res.status(404).send('File not found');
+    }
+    res.set('Content-Type', (file.metadata && file.metadata.contentType) || 'application/octet-stream');
+    res.set('Content-Length', String(file.length));
+    formBucket().openDownloadStream(file._id).on('error', next).pipe(res);
+  } catch (err) {
+    next(err);
   }
 });
 app.use('/images', express.static('images'));
@@ -256,6 +284,7 @@ app.get('/', async (req, res) => {
     const meetingsData = await Meeting.find().sort({ order: 1 });
     const aboutSetting = await Setting.findOne({ key: 'about' });
     const aboutText = aboutSetting ? aboutSetting.value : defaults.about;
+    const storedFiles = await storedFormFiles();
     const newMeetings = meetingsData.filter(m => m.audience === 'new');
     const existingMeetings = meetingsData.filter(m => m.audience !== 'new');
     const meetingOption = m => `
@@ -442,7 +471,7 @@ body { padding-top: 70px; }
                 <div class="card-header"><strong>${f.title}</strong></div>
                 <div class="card-body">
                   ${f.content}
-                  ${f.filename ? `<button onclick="attemptDownload('/forms/${f.filename}', this.dataset.title)" data-title="${esc(f.title)}" class="btn btn-primary btn-sm">Download Form</button>` : ''}
+                  ${f.filename && storedFiles.has(f.filename) ? `<button onclick="attemptDownload('/forms/${f.filename}', this.dataset.title)" data-title="${esc(f.title)}" class="btn btn-primary btn-sm">Download Form</button>` : ''}
                 </div>
                 <div class="card-footer text-muted">
                   <small><i><strong>Last Updated: <span class="local-datetime" data-iso="${f.lastUpdated}">${formatter.format(new Date(f.lastUpdated))}</span></strong></i></small>
@@ -829,6 +858,8 @@ app.get('/dashboard', isAuthenticated, async (req, res) => {
     };
     const aboutSetting = await Setting.findOne({ key: 'about' });
     const analytics = await getAnalytics();
+    const storedFiles = await storedFormFiles();
+    formsData.forEach(f => { f._doc.fileMissing = !f.filename || !storedFiles.has(f.filename); });
     let html = `
     <!DOCTYPE html>
     <html lang="en">
@@ -1145,11 +1176,12 @@ body { font-family: 'Open Sans', sans-serif; background-color: #f8f9fa; color: #
               \`;
             } else if (section === 'forms') {
               row.innerHTML = \`
-                <td>\${item.title}</td>
+                <td>\${item.title}\${item.fileMissing ? '<br><span class="badge bg-danger">File missing: upload it again</span>' : ''}</td>
                 <td>\${item.content}</td>
                 <td>\${new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(item.lastUpdated))}</td>
                 <td>
                   <button onclick="editRow(this)" class="btn btn-primary btn-sm"><i class="bi bi-pencil"></i></button>
+                  <button onclick="replaceFormFile('\${item._id}')" class="btn btn-secondary btn-sm" title="Upload a new file for this form"><i class="bi bi-upload"></i></button>
                   <button onclick="removeItem('\${section}', '\${item._id}')" class="btn btn-danger btn-sm"><i class="bi bi-trash"></i></button>
                 </td>
               \`;
@@ -1383,6 +1415,23 @@ function addItem(section) {
             });
           }
         }
+        // Upload a new file for an existing form, keeping its title and description
+        function replaceFormFile(id) {
+          var input = document.createElement('input');
+          input.type = 'file';
+          input.accept = '.pdf,.xls,.xlsx';
+          input.onchange = function () {
+            if (!input.files[0]) return;
+            var formData = new FormData();
+            formData.append('id', id);
+            formData.append('formFile', input.files[0]);
+            fetch('/upload-form', { method: 'POST', body: formData })
+              .then(function (r) { return r.json().then(function (body) { if (!r.ok) throw new Error(body.error || 'Upload failed'); }); })
+              .then(function () { localStorage.setItem('savedTab', 'sections'); location.reload(); })
+              .catch(function (err) { alert('Error uploading file: ' + err.message); });
+          };
+          input.click();
+        }
         function removeItem(section, id) {
           fetch('/delete-item', {
             method: 'POST',
@@ -1397,7 +1446,9 @@ function addItem(section) {
             }
           });
         }
-        function updateAlertActive() {
+        // Turning on Title or Content also turns the alert on; loading the page or flipping Active itself changes nothing
+        function updateAlertActive(event) {
+          const autoActivate = event && event.target.id !== 'alert-active' && event.target.checked;
           const enableTitle = document.getElementById('alert-enable-title').checked;
           const enableContent = document.getElementById('alert-enable-content').checked;
           const activeSwitch = document.getElementById('alert-active');
@@ -1408,7 +1459,7 @@ function addItem(section) {
             activeSwitch.disabled = true;
           } else {
             activeSwitch.disabled = false;
-            if (!activeSwitch.checked) {
+            if (autoActivate) {
               activeSwitch.checked = true;
             }
           }
@@ -1664,16 +1715,11 @@ app.post('/delete-item', isAuthenticated, async (req, res) => {
     if (section === 'forms') {
       const form = await Form.findById(id);
       if (form && form.filename) {
-        const filePath = path.join(__dirname, 'uploads/forms', path.basename(form.filename));
         try {
-          if (fs.existsSync(filePath)) {
-            fs.unlinkSync(filePath);
-            console.log('Deleted file:', form.filename);
-          } else {
-            console.log('File not found for deletion:', form.filename);
-          }
-        } catch (unlinkErr) {
-          console.error('Error deleting file:', unlinkErr);
+          await deleteFormFile(form.filename);
+          console.log('Deleted file:', form.filename);
+        } catch (fileErr) {
+          console.error('Error deleting file:', fileErr);
         }
       }
     }
@@ -1770,18 +1816,30 @@ app.post('/save-alert', isAuthenticated, async (req, res) => {
     res.status(500).send('Error');
   }
 });
-// Upload form endpoint
+// Upload form endpoint: a new form, or with "id" a replacement file for an existing one
 app.post('/upload-form', isAuthenticated, (req, res) => {
   upload.single('formFile')(req, res, async function (err) {
     if (err) {
       return res.status(400).json({ error: err.message });
     }
+    if (!req.file) return res.status(400).json({ error: 'No file received' });
     try {
+      if (req.body.id) {
+        const form = await Form.findById(req.body.id);
+        if (!form) return res.status(404).json({ error: 'Form not found' });
+        const oldFilename = form.filename;
+        form.filename = await storeFormFile(req.file);
+        form.lastUpdated = new Date();
+        await form.save();
+        if (oldFilename) await deleteFormFile(oldFilename).catch(e => console.error('Error deleting old file:', e));
+        console.log('Replaced file for form:', form._id);
+        return res.json(form);
+      }
       const newItem = {
         title: req.body.title,
         content: req.body.content,
         lastUpdated: new Date(),
-        filename: req.file.filename
+        filename: await storeFormFile(req.file)
       };
       const created = await Form.create(newItem);
       console.log('Uploaded form:', created._id);
