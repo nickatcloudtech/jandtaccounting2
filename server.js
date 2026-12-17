@@ -215,6 +215,12 @@ body { padding-top: 70px; }
 .accordion-button { background-color: #001f3f; color: white; font-weight: 600; }
 .accordion-button:not(.collapsed) { background-color: #001f3f; color: white; }
 .accordion-button:focus { box-shadow: none; }
+.btn-book { margin-top: 2rem; padding: 0.9rem 2.5rem; font-size: 1.4rem; border-radius: 30px; box-shadow: 0 4px 14px rgba(0,0,0,0.35); }
+.btn-book:hover { background-color: #ffe34d; border-color: #ffe34d; color: #001f3f; }
+.book-option { display: block; padding: 0.9rem 1rem; margin-bottom: 0.6rem; border: 1px solid #dee2e6; border-radius: 10px; text-decoration: none; color: #001f3f; }
+.book-option:hover { background-color: #f1f5f9; border-color: #001f3f; }
+.book-option strong { display: block; }
+.book-option span { font-size: 0.9rem; color: #6c757d; }
       </style>
       <script src="https://www.google.com/recaptcha/api.js" async defer></script>
     </head>
@@ -237,7 +243,7 @@ body { padding-top: 70px; }
               <li class="nav-item"><a class="nav-link" href="#" onclick="showSection('contact')">Contact</a></li>
               <li class="nav-item"><a class="nav-link" href="#" onclick="showSection('links')">Links</a></li>
               <li class="nav-item"><a class="nav-link" href="#" onclick="showSection('existingclients')">Existing Clients</a></li>
-              <li class="nav-item"><button class="btn btn-contact ms-2" onclick="showSection('contact')">Free Consultation</button></li>
+              <li class="nav-item"><button class="btn btn-contact ms-2" data-bs-toggle="modal" data-bs-target="#bookModal">Book A Meeting</button></li>
             </ul>
           </div>
         </div>
@@ -252,6 +258,7 @@ body { padding-top: 70px; }
   <img style="margin: 10px auto 0 auto;" src="/images/AccountingServices-R2.png" alt="Logo" class="hero-logo">
   <h1 style="color: white; font-weight: 700; font-size: 3rem; margin: 0 0 0.5rem 0; text-align: center;">J&T Accounting Services</h1>
   <h2 style="color: white; font-weight: 400; font-size: 1.5rem; margin: 0; text-align: center;">Supporting you & your growing business.</h2>
+  <button class="btn btn-contact btn-book" data-bs-toggle="modal" data-bs-target="#bookModal">Book A Meeting</button>
 </div>
 <img style="width: 320px; height: 320px; border-radius: 10px; display: block; margin: 40px auto 40px auto;" src="/images/US.jpg" alt="Tiffiny and James">
         <div class="text-center mb-4">
@@ -465,6 +472,14 @@ body { padding-top: 70px; }
       951-462-1406<br>
       <a href="mailto:Dennis@shogrenandassociates.com">Dennis@shogrenandassociates.com</a>
     </li>
+    <li class="list-group-item">
+      <strong>Real Estate transactions and lending services</strong><br>
+      Anthony Campos<br>
+      Arrive Real Estate<br>
+      951-258-2825<br>
+      <a href="mailto:Anthony@arrivelre.com">Anthony@arrivelre.com</a><br>
+      <a href="https://www.arrivelre.com" target="_blank">www.arrivelre.com</a>
+    </li>
   </ul>
 </div>
       <div id="existingclients" class="section container mt-4">
@@ -485,6 +500,38 @@ body { padding-top: 70px; }
 	<h4>For Tax Clients Who Would Like a Meeting by Google Meet</h4>
 	<p class="mb-4"><a href="https://calendly.com/jandtaccounting/30-minute-tax-meeting-video-call" target="_blank">Schedule a 30-Minute Tax Meeting (Google Meet)</a></p>
 	</div>
+      <!-- Book A Meeting Modal -->
+      <div class="modal fade" id="bookModal" tabindex="-1" aria-labelledby="bookModalLabel" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+          <div class="modal-content">
+            <div class="modal-header">
+              <h5 class="modal-title" id="bookModalLabel">Book A Meeting</h5>
+              <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+              <p class="mb-2"><strong>New clients</strong></p>
+              <a class="book-option" href="https://calendly.com/jandtaccounting/30min" target="_blank">
+                <strong>Free 30-Minute Consultation</strong>
+                <span>Get to know us and see how we can help</span>
+              </a>
+              <p class="mt-3 mb-2"><strong>Existing clients</strong></p>
+              <a class="book-option" href="https://calendly.com/jandtaccounting/30-minute-tax-meeting-phone" target="_blank">
+                <strong>30-Minute Tax Meeting (Phone)</strong>
+                <span>For tax clients</span>
+              </a>
+              <a class="book-option" href="https://calendly.com/jandtaccounting/30-minute-tax-meeting-video-call" target="_blank">
+                <strong>30-Minute Tax Meeting (Google Meet)</strong>
+                <span>For tax clients</span>
+              </a>
+              <a class="book-option" href="https://calendly.com/jandtaccounting/1-hour-periodic-meeting-video-call" target="_blank">
+                <strong>1-Hour Periodic Meeting (Video Call)</strong>
+                <span>For monthly bookkeeping and CFO advisory clients</span>
+              </a>
+              <p class="mt-3 mb-0 text-muted" style="font-size: 0.9rem;">Prefer to call? 951-409-3081</p>
+            </div>
+          </div>
+        </div>
+      </div>
       <!-- CAPTCHA Modal -->
       <div class="modal fade" id="captchaModal" tabindex="-1" aria-hidden="true">
         <div class="modal-dialog">
