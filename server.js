@@ -216,13 +216,16 @@ const upload = multer({
 },
   limits: { fileSize: 12 * 1024 * 1024 } // 12MB limit
 });
-function formBucket() {
+// Waits for the connection like Mongoose queries do; connection.db doesn't exist until connected
+async function formBucket() {
+  await mongoose.connection.asPromise();
   return new mongoose.mongo.GridFSBucket(mongoose.connection.db, { bucketName: 'formfiles' });
 }
 async function storeFormFile(file) {
   const filename = Date.now() + path.extname(file.originalname).toLowerCase();
+  const bucket = await formBucket();
   await new Promise((resolve, reject) => {
-    const stream = formBucket().openUploadStream(filename, { metadata: { contentType: file.mimetype, originalName: file.originalname } });
+    const stream = bucket.openUploadStream(filename, { metadata: { contentType: file.mimetype, originalName: file.originalname } });
     stream.on('finish', resolve).on('error', reject);
     stream.end(file.buffer);
   });
@@ -230,14 +233,14 @@ async function storeFormFile(file) {
 }
 async function deleteFormFile(filename) {
   if (!filename) return;
-  const bucket = formBucket();
+  const bucket = await formBucket();
   for (const f of await bucket.find({ filename }).toArray()) await bucket.delete(f._id);
   const diskPath = path.join(__dirname, 'uploads/forms', path.basename(filename));
   if (fs.existsSync(diskPath)) fs.unlinkSync(diskPath);
 }
 // Filenames that have a stored file, to flag forms whose file is missing
 async function storedFormFiles() {
-  const names = new Set((await formBucket().find({}, { projection: { filename: 1 } }).toArray()).map(f => f.filename));
+  const names = new Set((await (await formBucket()).find({}, { projection: { filename: 1 } }).toArray()).map(f => f.filename));
   try { fs.readdirSync(path.join(__dirname, 'uploads/forms')).forEach(n => names.add(n)); } catch (e) {}
   return names;
 }
@@ -245,14 +248,15 @@ app.get('/forms/:filename', async (req, res, next) => {
   if (!req.session.captchaVerified && !req.session.authenticated) return res.status(403).send('Verification required');
   const filename = path.basename(req.params.filename);
   try {
-    const [file] = await formBucket().find({ filename }).sort({ uploadDate: -1 }).limit(1).toArray();
+    const bucket = await formBucket();
+    const [file] = await bucket.find({ filename }).sort({ uploadDate: -1 }).limit(1).toArray();
     if (!file) {
       const diskPath = path.join(__dirname, 'uploads/forms', filename);
       return fs.existsSync(diskPath) ? res.sendFile(diskPath) : res.status(404).send('File not found');
     }
     res.set('Content-Type', (file.metadata && file.metadata.contentType) || 'application/octet-stream');
     res.set('Content-Length', String(file.length));
-    formBucket().openDownloadStream(file._id).on('error', next).pipe(res);
+    bucket.openDownloadStream(file._id).on('error', next).pipe(res);
   } catch (err) {
     next(err);
   }
