@@ -12,6 +12,8 @@ const mongoose = require('mongoose');
 const crypto = require('crypto');
 const defaults = require('./defaults');
 const app = express();
+// Render's proxy sits in front of the app; use the visitor's IP (X-Forwarded-For) for rate limits
+app.set('trust proxy', 1);
 // Settings from .env. Anything missing disables only the feature that needs it, so the public site stays up.
 const ADMIN_USERNAME = process.env.ADMIN_USERNAME;
 const ADMIN_PASSWORD_HASH = process.env.ADMIN_PASSWORD_HASH;
