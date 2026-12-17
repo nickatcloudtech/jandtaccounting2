@@ -9,13 +9,47 @@ const multer = require('multer');
 const path = require('path');
 const nodemailer = require('nodemailer');
 const mongoose = require('mongoose');
+const crypto = require('crypto');
+const defaults = require('./defaults');
 const app = express();
-const fs = require('fs');
+// Settings from .env. Anything missing disables only the feature that needs it, so the public site stays up.
+const ADMIN_USERNAME = process.env.ADMIN_USERNAME;
+const ADMIN_PASSWORD_HASH = process.env.ADMIN_PASSWORD_HASH;
+const RECAPTCHA_SITE_KEY = process.env.RECAPTCHA_SITE_KEY || '';
+const RECAPTCHA_SECRET = process.env.RECAPTCHA_SECRET;
+const NOTIFY_EMAIL = process.env.NOTIFY_EMAIL || 'help@jandtaccounting.com';
+const SITE_URL = (process.env.SITE_URL || 'https://jandtaccounting.com').replace(/\/$/, '');
+let SESSION_SECRET = process.env.SESSION_SECRET;
+if (!SESSION_SECRET) {
+  console.warn('SESSION_SECRET is not set; using a random one, so logins reset on every restart.');
+  SESSION_SECRET = crypto.randomBytes(32).toString('hex');
+}
+if (!ADMIN_USERNAME || !ADMIN_PASSWORD_HASH) console.warn('ADMIN_USERNAME / ADMIN_PASSWORD_HASH not set; dashboard login is disabled.');
+if (!RECAPTCHA_SITE_KEY || !RECAPTCHA_SECRET) console.warn('RECAPTCHA_SITE_KEY / RECAPTCHA_SECRET not set; form downloads will fail verification.');
+// Escape text for HTML output
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+// Plain text from the dashboard → HTML: escaped, emails/URLs/phones linked, blank line = new paragraph, newline = line break
+function richText(text) {
+  const linked = esc(text)
+    .replace(/\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g, '<a href="mailto:$1">$1</a>')
+    .replace(/(^|[\s(])((?:https?:\/\/|www\.)[^\s<)]+)/g, (m, pre, url) => `${pre}<a href="${url.startsWith('www.') ? 'https://' + url : url}" target="_blank" rel="noopener">${url}</a>`)
+    .replace(/(^|[\s(])(\d{3}-\d{3}-\d{4})\b/g, (m, pre, num) => `${pre}<a href="tel:${num.replace(/-/g, '')}">${num}</a>`);
+  return linked.split(/\n\s*\n/).map(p => `<p>${p.trim().replace(/\n/g, '<br>')}</p>`).join('');
+}
+// JSON safe to drop inside a <script> tag
+function scriptJson(value) {
+  return JSON.stringify(value).replace(/</g, '\\u003c');
+}
+function getMailer() {
+  return nodemailer.createTransport({
+    service: 'gmail',
+    auth: { user: process.env.EMAIL_USER, pass: process.env.EMAIL_PASS }
+  });
+}
 // MongoDB Connection with Logging
-mongoose.connect(process.env.MONGODB_URI, {
-  useNewUrlParser: true,
-  useUnifiedTopology: true
-}).then(() => {
+mongoose.connect(process.env.MONGODB_URI).then(() => {
   console.log('MongoDB connected successfully');
 }).catch(err => {
   console.error('MongoDB connection error:', err);
@@ -66,6 +100,44 @@ const ClassSchema = new mongoose.Schema({
   }]
 });
 const Class = mongoose.model('Class', ClassSchema, 'classes');
+// Site Content tab: ordered lists edited in the dashboard
+const Link = mongoose.model('Link', new mongoose.Schema({
+  title: String,
+  content: String,
+  order: Number
+}), 'links');
+const Service = mongoose.model('Service', new mongoose.Schema({
+  title: String,
+  content: String,
+  order: Number
+}), 'services');
+const Meeting = mongoose.model('Meeting', new mongoose.Schema({
+  title: String,
+  content: String,
+  url: String,
+  audience: { type: String, enum: ['new', 'existing'] },
+  order: Number
+}), 'meetings');
+// Single text blocks (About page)
+const Setting = mongoose.model('Setting', new mongoose.Schema({
+  key: { type: String, unique: true },
+  value: String
+}), 'settings');
+// Analytics events; removed automatically after two years
+const Event = mongoose.model('Event', new mongoose.Schema({
+  type: String,
+  label: String,
+  at: { type: Date, default: Date.now, expires: 60 * 60 * 24 * 730 }
+}), 'events');
+const MODELS = { news: News, faq: Faq, forms: Form, classes: Class, links: Link, services: Service, meetings: Meeting };
+const ORDERED_SECTIONS = ['links', 'services', 'meetings'];
+// Events the browser may report through /track; the server records the rest itself
+const CLIENT_EVENTS = ['book_open', 'book_click', 'form_download'];
+const BOT_UA = /bot|crawl|spider|slurp|facebookexternalhit|preview|curl|wget|python|headless|monitor/i;
+function recordEvent(type, label) {
+  Event.create({ type, label: label ? String(label).slice(0, 200) : undefined })
+    .catch(err => console.error('Error recording event:', err));
+}
 // Initialize Default Data if Collections are Empty
 (async () => {
   try {
@@ -88,13 +160,23 @@ const Class = mongoose.model('Class', ClassSchema, 'classes');
       await Alert.create({ title: '', content: '', color: 'warning', active: false, orientation: 'top', enableTitle: true, enableContent: true });
       console.log('Default alert initialized');
     }
+    for (const [section, model] of [['links', Link], ['services', Service], ['meetings', Meeting]]) {
+      if (await model.countDocuments() === 0) {
+        await model.insertMany(defaults[section].map((item, order) => ({ ...item, order })));
+        console.log(`Default ${section} initialized`);
+      }
+    }
+    if (!await Setting.exists({ key: 'about' })) {
+      await Setting.create({ key: 'about', value: defaults.about });
+      console.log('Default about text initialized');
+    }
   } catch (err) {
     console.error('Error initializing defaults:', err);
   }
 })();
 app.use(bodyParser.urlencoded({ extended: true }));
 app.use(bodyParser.json());
-app.use(session({ secret: process.env.SESSION_SECRET || 'secret-key', resave: false, saveUninitialized: true }));
+app.use(session({ secret: SESSION_SECRET, resave: false, saveUninitialized: false, cookie: { httpOnly: true, sameSite: 'lax' } }));
 app.use(helmet({
   contentSecurityPolicy: {
     directives: {
@@ -114,8 +196,10 @@ const rateLimiter = new RateLimiterMemory({
   points: 5, // 5 attempts
   duration: 60 // per minute
 });
-// Hashed password (uncomment and replace with your hash from bcrypt.hashSync('abc123', 10))
-const hashedPassword = '$2b$10$PxRzRA6Y6nCSDZENL3flM.nptyXo/JyEbn6pkRQgYnwZucUdNGGUu';
+// Public form limits per IP: contact messages and class signups, and analytics pings
+const contactLimiter = new RateLimiterMemory({ points: 5, duration: 600 });
+const signupLimiter = new RateLimiterMemory({ points: 10, duration: 600 });
+const trackLimiter = new RateLimiterMemory({ points: 60, duration: 60 });
 // Configure Multer for file uploads
 const storage = multer.diskStorage({
   destination: (req, file, cb) => {
@@ -165,14 +249,39 @@ app.get('/', async (req, res) => {
     console.log('Retrieved forms:', formsData.length);
     console.log('Retrieved classes:', classesData.length);
     console.log('Retrieved alert:', alertData ? 'Yes' : 'No');
+    const linksData = await Link.find().sort({ order: 1 });
+    const servicesData = await Service.find().sort({ order: 1 });
+    const meetingsData = await Meeting.find().sort({ order: 1 });
+    const aboutSetting = await Setting.findOne({ key: 'about' });
+    const aboutText = aboutSetting ? aboutSetting.value : defaults.about;
+    const newMeetings = meetingsData.filter(m => m.audience === 'new');
+    const existingMeetings = meetingsData.filter(m => m.audience !== 'new');
+    const meetingOption = m => `
+              <a class="book-option" href="${esc(m.url)}" target="_blank" rel="noopener" data-meeting="${esc(m.title)}">
+                <strong>${esc(m.title)}</strong>
+                <span>${esc(m.content)}</span>
+              </a>`;
+    if (!BOT_UA.test(req.get('user-agent') || '')) recordEvent('page_view');
+    const siteDescription = 'J & T Accounting Services provides accounting, tax preparation, business start-up and consulting for businesses and individuals in all 50 states.';
     let html = `
     <!DOCTYPE html>
     <html lang="en">
     <head>
       <meta charset="UTF-8">
       <meta name="viewport" content="width=device-width, initial-scale=1">
-      <title>J&T Accounting</title>
+      <title>J&T Accounting Services | Accounting & Tax Preparation</title>
+      <meta name="description" content="${siteDescription}">
+      <link rel="canonical" href="${SITE_URL}/">
+      <link rel="icon" href="/images/AccountingServices-R2.png">
+      <meta property="og:type" content="website">
+      <meta property="og:site_name" content="J&T Accounting Services">
+      <meta property="og:title" content="J&T Accounting Services">
+      <meta property="og:description" content="${siteDescription}">
+      <meta property="og:url" content="${SITE_URL}/">
+      <meta property="og:image" content="${SITE_URL}/images/AccountingServices-R2.png">
+      <meta name="twitter:card" content="summary">
       <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+      <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.10.0/font/bootstrap-icons.css" rel="stylesheet">
       <link href="https://fonts.googleapis.com/css2?family=Open+Sans:wght@400;600;700&display=swap" rel="stylesheet">
       <style>
         body { font-family: 'Open Sans', sans-serif; background-color: #f8f9fa; color: #333; }
@@ -221,6 +330,7 @@ body { padding-top: 70px; }
 .book-option:hover { background-color: #f1f5f9; border-color: #001f3f; }
 .book-option strong { display: block; }
 .book-option span { font-size: 0.9rem; color: #6c757d; }
+.site-footer { text-align: center; padding: 2rem 0 5rem; font-size: 0.85rem; color: #6c757d; }
       </style>
       <script src="https://www.google.com/recaptcha/api.js" async defer></script>
     </head>
@@ -233,16 +343,16 @@ body { padding-top: 70px; }
           </button>
           <div class="collapse navbar-collapse" id="navbarNav">
             <ul class="navbar-nav ms-auto">
-              <li class="nav-item"><a class="nav-link" href="#" onclick="showSection('home')">Home</a></li>
-              <li class="nav-item"><a class="nav-link" href="#" onclick="showSection('about')">About</a></li>
-              <li class="nav-item"><a class="nav-link" href="#" onclick="showSection('services')">Services</a></li>
-              <li class="nav-item"><a class="nav-link" href="#" onclick="showSection('classes')">Classes</a></li>
-              <li class="nav-item"><a class="nav-link" href="#" onclick="showSection('forms')">Forms</a></li>
-              <li class="nav-item"><a class="nav-link" href="#" onclick="showSection('news')">News</a></li>
-              <li class="nav-item"><a class="nav-link" href="#" onclick="showSection('faq')">FAQ</a></li>
-              <li class="nav-item"><a class="nav-link" href="#" onclick="showSection('contact')">Contact</a></li>
-              <li class="nav-item"><a class="nav-link" href="#" onclick="showSection('links')">Links</a></li>
-              <li class="nav-item"><a class="nav-link" href="#" onclick="showSection('existingclients')">Existing Clients</a></li>
+              <li class="nav-item"><a class="nav-link" href="#home">Home</a></li>
+              <li class="nav-item"><a class="nav-link" href="#about">About</a></li>
+              <li class="nav-item"><a class="nav-link" href="#services">Services</a></li>
+              <li class="nav-item"><a class="nav-link" href="#classes">Classes</a></li>
+              <li class="nav-item"><a class="nav-link" href="#forms">Forms</a></li>
+              <li class="nav-item"><a class="nav-link" href="#news">News</a></li>
+              <li class="nav-item"><a class="nav-link" href="#faq">FAQ</a></li>
+              <li class="nav-item"><a class="nav-link" href="#contact">Contact</a></li>
+              <li class="nav-item"><a class="nav-link" href="#links">Links</a></li>
+              <li class="nav-item"><a class="nav-link" href="#existingclients">Existing Clients</a></li>
               <li class="nav-item"><button class="btn btn-contact ms-2" data-bs-toggle="modal" data-bs-target="#bookModal">Book A Meeting</button></li>
             </ul>
           </div>
@@ -280,12 +390,8 @@ body { padding-top: 70px; }
       </div>
       <div id="about" class="section container mt-4">
         <h2>About J&T Accounting Services</h2>
-          <img style="width: 500px; height: 500px; border-radius: 10px; display: block; margin: 50px auto 50px auto;" src="/images/US.jpg" alt="Tiffiny and James">
-	        <p>Hello, we're James Beltrame and Tiffiny Trupe, proud owners of J&T Accounting Services, LLC.</p>
-		<p>James brings over 25 years in the custom home industry as a master tradesman and project manager. During the Great Recession, he leveraged his business degree, completed an H&R Block course, and became a tax preparer. He balanced six tax seasons at Block with his construction work—until our paths crossed.</p>
-		<p>We met in 2016 at an H&R Block orientation, collaborating occasionally in the same office. By season's end, we launched our own practice from home, building a loyal clientele. In 2017, we opened an office and grew steadily until COVID prompted a shift to remote work. With today's technology, we deliver the same personalized service without in-person meetings. This evolution led us to relocate our practice to Utah, where we now call home. As an IRS Enrolled Agent (EA), James represents taxpayers nationwide across all 50 states.</p>
-		<p>As for me, Tiffiny, I'm a mom to two amazing boys. I paused my accounting career to raise them and volunteer endlessly at their schools—it felt like I lived there! After my divorce, re-entering the workforce after 13 years was tough; no recent experience meant constant rejections. Spotting an H&R Block class, I thought, "What do I have to lose?" I passed but, due to a management mix-up, started as a Client Service Professional across two offices—where I met James. We connected weekly, and the rest is history. I believe things happen for a reason: that detour let me observe and refine my approach. I'm not one for multitasking chit-chat while crunching numbers—I thrive on focus.</p>
-		<p>Together, we're a seamless team. I prepare every return; James reviews and we collaborate on solutions. We double-check everything, with James leading on corporate filings and IRS matters. We both love guiding businesses and cheering on our clients' success—because when they thrive, so do we!</p>
+          <img style="width: 500px; max-width: 100%; height: auto; border-radius: 10px; display: block; margin: 50px auto 50px auto;" src="/images/US.jpg" alt="Tiffiny and James">
+        ${richText(aboutText)}
 
 	<div class="text-center mb-4">
           <button class="btn btn-contact" onclick="showSection('contact')">Contact Us Today!</button>
@@ -294,38 +400,16 @@ body { padding-top: 70px; }
       <div id="services" class="section container mt-4">
         <h2>Services</h2>
         <div class="row">
+          ${servicesData.map(s => `
           <div class="col-12 col-md-6 col-lg-3 mb-3">
-            <div class="card">
-              <div class="card-header"><strong>Accounting</strong></div>
+            <div class="card h-100">
+              <div class="card-header"><strong>${esc(s.title)}</strong></div>
               <div class="card-body">
-                An accountant is NOT a tax preparer and a tax preparer is NOT an accountant. Fortunately for you, we are both accountants and tax preparers. This is extremely rare. An accountant’s job is to organize all money in and out into the correct categories which in the end needs to balance. Every penny needs to be accounted for and that is what we do. Accounting must be completed before a business tax return can be started. We are QBO (QuickBooks Online) Pro Advisors and can help you set up an account and assist you throughout the year.
+                ${richText(s.content)}
               </div>
             </div>
           </div>
-          <div class="col-12 col-md-6 col-lg-3 mb-3">
-            <div class="card">
-              <div class="card-header"><strong>Taxes</strong></div>
-              <div class="card-body">
-                We prepare and file federal and state tax returns for C Corps, S Corps, Partnerships, Estates and Trusts and individuals. We have legal authority to file in all 50 states and represent tax payers if the need arises. An LLC is either a C Corp, S Corp, Partnership or Sole Proprietorship. It’s very important to know which you have as the filing requirements are very different.
-              </div>
-            </div>
-          </div>
-          <div class="col-12 col-md-6 col-lg-3 mb-3">
-            <div class="card">
-              <div class="card-header"><strong>Business Start-Up</strong></div>
-              <div class="card-body">
-                Should I start a business? Am I cut out for it? There are big pros and cons to doing this. You must evaluate your personal strengths, weaknesses and family life. If you decide to start a business…. what entity do I choose? Before deciding this PLEASE consult a professional. This is NOT something you can decide watching YouTube or other social media. The internet often leads people to the wrong decision. We will carefully evaluate your situation and advise on the pros and cons of each. Once the decision is made, we will help you set up the entity and guide you through the proper operation.
-              </div>
-            </div>
-          </div>
-          <div class="col-12 col-md-6 col-lg-3 mb-3">
-            <div class="card">
-              <div class="card-header"><strong>Business Consulting</strong></div>
-              <div class="card-body">
-                As a business owner sometimes, you feel alone. This is where we come in. We help analyze your business, help you make monetary decisions and help you propel forward so you can become successful. We get that you can’t talk to your employees or your family because they don’t understand or don’t have the knowledge or honestly may just have their own agenda.
-              </div>
-            </div>
-          </div>
+          `).join('')}
         </div>
       </div>
       <div id="classes" class="section container mt-4">
@@ -356,7 +440,7 @@ body { padding-top: 70px; }
                 <div class="card-header"><strong>${f.title}</strong></div>
                 <div class="card-body">
                   ${f.content}
-                  ${f.filename ? `<button onclick="attemptDownload('/forms/${f.filename}')" class="btn btn-primary btn-sm">Download Form</button>` : ''}
+                  ${f.filename ? `<button onclick="attemptDownload('/forms/${f.filename}', this.dataset.title)" data-title="${esc(f.title)}" class="btn btn-primary btn-sm">Download Form</button>` : ''}
                 </div>
                 <div class="card-footer text-muted">
                   <small><i><strong>Last Updated: <span class="local-datetime" data-iso="${f.lastUpdated}">${formatter.format(new Date(f.lastUpdated))}</span></strong></i></small>
@@ -406,15 +490,17 @@ body { padding-top: 70px; }
       </div>
       <div id="contact" class="section container mt-4">
         <h2>Contact Us</h2>
-        <p>See how our accounting expertise and personalized services can save you time, money, and frustration with managing your finances. We offer both free introductary consultations and fee based analysis and on going advice.</p>
-        <p>Please call or use the form below to set up an appointment.</p>
+        <p>See how our accounting expertise and personalized services can save you time, money, and frustration with managing your finances. We offer both free introductory consultations and fee-based analysis and ongoing advice.</p>
+        <p>Book a meeting online, call, or use the form below to set up an appointment.</p>
+        <div class="mb-4">
+          <button class="btn btn-contact btn-lg" data-bs-toggle="modal" data-bs-target="#bookModal">Book A Meeting</button>
+        </div>
         <div class="alert alert-info mb-4" role="alert">
-          <p><p><strong>Mailing Address</strong></p>
+          <p><strong>Mailing Address</strong></p>
           <p>HC 74 Box 5110</p>
           <p>Adamsville, UT 84731-5116</p>
-          <p>If you are sending us information via UPS or FedEx, please contact us for an alternative address.</p>
+          <p class="mb-0">If you are sending us information via UPS or FedEx, please contact us for an alternative address.</p>
         </div>
-        <p class="mb-4"><a href="https://calendly.com/jandtaccounting/30min" target="_blank">Schedule an Initial 30-Minute Consultation with us</a></a></p>
         <p class="mb-4">Email Us: <b><a href="mailto:help@jandtaccounting.com">help@jandtaccounting.com</a></b></p>
         <p class="mb-4">Call Us: <b>951-409-3081</b></p>
         <div class="container mt-4">
@@ -446,40 +532,11 @@ body { padding-top: 70px; }
      <div id="links" class="section container mt-4">
   <h2>Links</h2>
   <ul class="list-group list-group-flush">
+    ${linksData.map(l => `
     <li class="list-group-item">
-      <strong>Internal Revenue Service</strong> (To make any federal tax payments or inquiries)<br>
-      <a href="https://www.irs.gov" target="_blank">www.irs.gov</a>
-    </li>
-    <li class="list-group-item">
-      <strong>California Franchise Tax Board</strong> (To make any California State tax payments or inquiries)<br>
-      <a href="https://www.ftb.ca.gov" target="_blank">www.ftb.ca.gov</a>
-    </li>
-    <li class="list-group-item">
-      <strong>Arizona Department of Revenue</strong> (For all Arizona tax issues and payments)<br>
-      <a href="https://azdor.gov/" target="_blank">https://azdor.gov/</a>
-    </li>
-    <li class="list-group-item">
-      <strong>Referral for Financial Planners and Advisors</strong> (Retirement and Investment Planning)<br>
-      Steve Antinucci<br>
-      On Point Wealth Management<br>
-      909-797-2000<br>
-      <a href="mailto:Steve@onpointwealth.com">Steve@onpointwealth.com</a>
-    </li>
-    <li class="list-group-item">
-      <strong>Referral for Court ordered Forensic Accounting, Business Valuations, and Estate Fiduciary Services</strong><br>
-      Dennis Shogren<br>
-      Shogren and Associates<br>
-      951-462-1406<br>
-      <a href="mailto:Dennis@shogrenandassociates.com">Dennis@shogrenandassociates.com</a>
-    </li>
-    <li class="list-group-item">
-      <strong>Real Estate transactions and lending services</strong><br>
-      Anthony Campos<br>
-      Arrive Real Estate<br>
-      951-258-2825<br>
-      <a href="mailto:Anthony@arrivelre.com">Anthony@arrivelre.com</a><br>
-      <a href="https://www.arrivelre.com" target="_blank">www.arrivelre.com</a>
-    </li>
+      <strong>${esc(l.title)}</strong>
+      ${richText(l.content)}
+    </li>`).join('')}
   </ul>
 </div>
       <div id="existingclients" class="section container mt-4">
@@ -493,13 +550,13 @@ body { padding-top: 70px; }
         <p class="mb-4">Call Us: <b>951-409-3081</b></p>
 	<h3>Log in to your Tax Dome account here</h3>
         <p class="mb-4"><a href="https://jtaccountingservicesllc.taxdome.com/" target="_blank">J&amp;T Accounting Services TaxDome Site</a></p>
-	<h4>For Monthly Bookkeeping and CFO Advisory Clients</h4>
-	<p class="mb-4"><a href="https://calendly.com/jandtaccounting/1-hour-periodic-meeting-video-call" target="_blank">Schedule a 1-Hour Periodic Meeting (Video Call)</a></p>
-   	<h4>For Tax Clients Who Would Like a Meeting by Phone</h4>
-	<p class="mb-4"><a href="https://calendly.com/jandtaccounting/30-minute-tax-meeting-phone" target="_blank">Schedule a 30-Minute Tax Meeting (Phone)</a></p>
-	<h4>For Tax Clients Who Would Like a Meeting by Google Meet</h4>
-	<p class="mb-4"><a href="https://calendly.com/jandtaccounting/30-minute-tax-meeting-video-call" target="_blank">Schedule a 30-Minute Tax Meeting (Google Meet)</a></p>
-	</div>
+        <h3>Schedule a Meeting</h3>
+        ${existingMeetings.map(m => `
+        <h4 class="h5 mt-3">${esc(m.content)}</h4>
+        <p class="mb-3"><a href="${esc(m.url)}" target="_blank" rel="noopener" data-meeting="${esc(m.title)}">Schedule a ${esc(m.title)}</a></p>`).join('')}
+        <button class="btn btn-contact mt-2" data-bs-toggle="modal" data-bs-target="#bookModal">See All Meeting Options</button>
+      </div>
+      <footer class="site-footer">&copy; <span id="copyright-year"></span> J &amp; T Accounting Services, LLC</footer>
       <!-- Book A Meeting Modal -->
       <div class="modal fade" id="bookModal" tabindex="-1" aria-labelledby="bookModalLabel" aria-hidden="true">
         <div class="modal-dialog modal-dialog-centered">
@@ -509,24 +566,8 @@ body { padding-top: 70px; }
               <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
             </div>
             <div class="modal-body">
-              <p class="mb-2"><strong>New clients</strong></p>
-              <a class="book-option" href="https://calendly.com/jandtaccounting/30min" target="_blank">
-                <strong>Free 30-Minute Consultation</strong>
-                <span>Get to know us and see how we can help</span>
-              </a>
-              <p class="mt-3 mb-2"><strong>Existing clients</strong></p>
-              <a class="book-option" href="https://calendly.com/jandtaccounting/30-minute-tax-meeting-phone" target="_blank">
-                <strong>30-Minute Tax Meeting (Phone)</strong>
-                <span>For tax clients</span>
-              </a>
-              <a class="book-option" href="https://calendly.com/jandtaccounting/30-minute-tax-meeting-video-call" target="_blank">
-                <strong>30-Minute Tax Meeting (Google Meet)</strong>
-                <span>For tax clients</span>
-              </a>
-              <a class="book-option" href="https://calendly.com/jandtaccounting/1-hour-periodic-meeting-video-call" target="_blank">
-                <strong>1-Hour Periodic Meeting (Video Call)</strong>
-                <span>For monthly bookkeeping and CFO advisory clients</span>
-              </a>
+              ${newMeetings.length ? `<p class="mb-2"><strong>New clients</strong></p>${newMeetings.map(meetingOption).join('')}` : ''}
+              ${existingMeetings.length ? `<p class="mt-3 mb-2"><strong>Existing clients</strong></p>${existingMeetings.map(meetingOption).join('')}` : ''}
               <p class="mt-3 mb-0 text-muted" style="font-size: 0.9rem;">Prefer to call? 951-409-3081</p>
             </div>
           </div>
@@ -541,7 +582,7 @@ body { padding-top: 70px; }
               <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
             </div>
             <div class="modal-body">
-              <div class="g-recaptcha" data-sitekey="6LdrqpwrAAAAAL1wc-uV_1Ie9W_q88EIqmcmAPx1" data-callback="onCaptchaSuccess"></div>
+              <div class="g-recaptcha" data-sitekey="${esc(RECAPTCHA_SITE_KEY)}" data-callback="onCaptchaSuccess"></div>
             </div>
           </div>
         </div>
@@ -578,8 +619,15 @@ body { padding-top: 70px; }
       <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
       <script>
         let downloadUrl = '';
+        // Anonymous usage counts for the dashboard's Analytics tab
+        function track(type, label) {
+          fetch('/track', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type, label }), keepalive: true }).catch(() => {});
+        }
+        document.getElementById('bookModal').addEventListener('show.bs.modal', () => track('book_open'));
+        document.querySelectorAll('[data-meeting]').forEach(a => a.addEventListener('click', () => track('book_click', a.dataset.meeting)));
         let currentClassId = '';
-        function attemptDownload(url) {
+        function attemptDownload(url, title) {
+          track('form_download', title);
           fetch('/check-verified')
             .then(response => response.json())
             .then(data => {
@@ -634,17 +682,29 @@ body { padding-top: 70px; }
             }
           });
         }
-       function showSection(sectionId) {
-  document.querySelectorAll('.section').forEach(sec => sec.classList.remove('active'));
-  document.getElementById(sectionId).classList.add('active');
-  // New: Close navbar collapse on mobile after click
-  const collapse = document.querySelector('.navbar-collapse');
-  if (collapse.classList.contains('show')) {
-    new bootstrap.Collapse(collapse).hide();
-  }
-}
-        // Show home by default
-        showSection('home');
+        // Each section has its own URL (#about, #links, ...) so it can be linked, bookmarked and reached with Back.
+        // #book shows the home page with the Book A Meeting window open.
+        function renderSection() {
+          let sectionId = location.hash.slice(1) || 'home';
+          const openBooking = sectionId === 'book';
+          if (openBooking || !document.getElementById(sectionId) || !document.getElementById(sectionId).classList.contains('section')) sectionId = 'home';
+          document.querySelectorAll('.section').forEach(sec => sec.classList.remove('active'));
+          document.getElementById(sectionId).classList.add('active');
+          // After the browser's own jump to the matching id
+          setTimeout(() => window.scrollTo(0, 0), 0);
+          const collapse = document.querySelector('.navbar-collapse');
+          if (collapse.classList.contains('show')) {
+            new bootstrap.Collapse(collapse).hide();
+          }
+          if (openBooking) bootstrap.Modal.getOrCreateInstance(document.getElementById('bookModal')).show();
+        }
+        function showSection(sectionId) {
+          if (location.hash === '#' + sectionId) renderSection();
+          else location.hash = sectionId;
+        }
+        window.addEventListener('hashchange', renderSection);
+        window.addEventListener('load', () => setTimeout(() => window.scrollTo(0, 0), 0));
+        renderSection();
         document.querySelectorAll('.local-datetime').forEach(span => {
           const date = new Date(span.dataset.iso);
           span.textContent = new Intl.DateTimeFormat(navigator.language, { dateStyle: 'medium', timeStyle: 'short' }).format(date);
@@ -713,9 +773,15 @@ footer a { color: #6c757d; text-decoration: underline; }
 app.post('/schwertfisch', async (req, res) => {
   try {
     await rateLimiter.consume(req.ip); // Rate limit by IP
-    if (req.body.username === 'helpatjandt' && await bcrypt.compare(req.body.password, hashedPassword)) {
-      req.session.authenticated = true;
-      res.redirect('/dashboard');
+    const valid = ADMIN_USERNAME && ADMIN_PASSWORD_HASH && req.body.username === ADMIN_USERNAME
+      && await bcrypt.compare(String(req.body.password || ''), ADMIN_PASSWORD_HASH);
+    if (valid) {
+      // New session id on login so a pre-login session cookie can't be reused
+      req.session.regenerate(err => {
+        if (err) return res.status(500).send('Login error');
+        req.session.authenticated = true;
+        res.redirect('/dashboard');
+      });
     } else {
       res.send(`
         <!DOCTYPE html>
@@ -754,6 +820,13 @@ app.get('/dashboard', isAuthenticated, async (req, res) => {
     console.log('Retrieved forms for dashboard:', formsData.length);
     console.log('Retrieved classes for dashboard:', classesData.length);
     console.log('Retrieved alert for dashboard:', alertData ? 'Yes' : 'No');
+    const contentData = {
+      links: await Link.find().sort({ order: 1 }),
+      services: await Service.find().sort({ order: 1 }),
+      meetings: await Meeting.find().sort({ order: 1 })
+    };
+    const aboutSetting = await Setting.findOne({ key: 'about' });
+    const analytics = await getAnalytics();
     let html = `
     <!DOCTYPE html>
     <html lang="en">
@@ -805,6 +878,7 @@ body { font-family: 'Open Sans', sans-serif; background-color: #f8f9fa; color: #
           <div class="collapse navbar-collapse" id="navbarNav">
             <ul class="navbar-nav ms-auto">
               <li class="nav-item"><a class="nav-link" href="#" onclick="showTab('sections')">Sections</a></li>
+              <li class="nav-item"><a class="nav-link" href="#" onclick="showTab('content')">Site Content</a></li>
               <li class="nav-item"><a class="nav-link" href="#" onclick="showTab('classes')">Classes</a></li>
               <li class="nav-item"><a class="nav-link" href="#" onclick="showTab('analytics')">Analytics</a></li>
             </ul>
@@ -822,14 +896,14 @@ body { font-family: 'Open Sans', sans-serif; background-color: #f8f9fa; color: #
                 <div id="alert-title-switch" class="form-check form-switch me-2">
                   <input class="form-check-input" type="checkbox" id="alert-enable-title" ${alertData.enableTitle ? 'checked' : ''}>
                 </div>
-                <input type="text" id="alert-title" class="form-control" value="${alertData.title || ''}">
+                <input type="text" id="alert-title" class="form-control" value="${esc(alertData.title)}">
               </div>
               <div class="form-group mb-3 d-flex align-items-center">
                 <label for="alert-content" class="me-2">Content</label>
                 <div id="alert-content-switch" class="form-check form-switch me-2">
                   <input class="form-check-input" type="checkbox" id="alert-enable-content" ${alertData.enableContent ? 'checked' : ''}>
                 </div>
-                <textarea id="alert-content" class="form-control" rows="3">${alertData.content || ''}</textarea>
+                <textarea id="alert-content" class="form-control" rows="3">${esc(alertData.content)}</textarea>
               </div>
               <div class="form-group mb-3">
                 <label for="alert-color">Color</label>
@@ -920,6 +994,23 @@ body { font-family: 'Open Sans', sans-serif; background-color: #f8f9fa; color: #
             <div class="col-auto"><button onclick="addItem('forms')" class="btn btn-success"><i class="bi bi-plus-circle"></i></button></div>
           </div>
         </div>
+        <div id="content-tab" class="tab-content">
+          <p class="text-muted">Changes here show on the public site right away. Plain text only: email addresses, web addresses (starting with www. or https://) and phone numbers like 951-409-3081 become links automatically. Leave a blank line to start a new paragraph.</p>
+          <h2>About Page</h2>
+          <div class="card mb-4">
+            <div class="card-body">
+              <textarea id="about-text" class="form-control mb-2" rows="12">${esc(aboutSetting ? aboutSetting.value : '')}</textarea>
+              <button class="btn btn-success btn-sm" onclick="saveAbout()"><i class="bi bi-check-circle"></i> Save About Text</button>
+            </div>
+          </div>
+          <h2>Book A Meeting Options</h2>
+          <p class="text-muted">These appear in the Book A Meeting window, and the existing-client ones also on the Existing Clients page.</p>
+          <div id="content-meetings" class="mb-4"></div>
+          <h2>Services</h2>
+          <div id="content-services" class="mb-4"></div>
+          <h2>Links</h2>
+          <div id="content-links" class="mb-4"></div>
+        </div>
         <div id="classes-tab" class="tab-content">
           <!-- Classes Section -->
           <h2>Classes</h2>
@@ -954,7 +1045,7 @@ body { font-family: 'Open Sans', sans-serif; background-color: #f8f9fa; color: #
             ${classesData.map(c => `
               <div class="col-12 mb-3">
                 <div class="card">
-                  <div class="card-header" style="background-color: ${c.active ? '#28a745' : '#dc3545'}; color: white;"><strong>Roster for ${c.title}</strong></div>
+                  <div class="card-header" style="background-color: ${c.active ? '#28a745' : '#dc3545'}; color: white;"><strong>Roster for ${esc(c.title)}</strong></div>
                   <div class="card-body">
                     ${c.roster.length > 0 ? `
                       <table class="table table-striped">
@@ -970,9 +1061,9 @@ body { font-family: 'Open Sans', sans-serif; background-color: #f8f9fa; color: #
                         <tbody>
                           ${c.roster.map((r, index) => `
                             <tr>
-                              <td>${r.firstName}</td>
-                              <td>${r.lastName}</td>
-                              <td>${r.email}</td>
+                              <td>${esc(r.firstName)}</td>
+                              <td>${esc(r.lastName)}</td>
+                              <td>${esc(r.email)}</td>
                               <td>${formatter.format(new Date(r.date))}</td>
                               <td><button class="btn btn-danger btn-sm" onclick="deleteRosterEntry('${c._id}', ${index})"><i class="bi bi-trash"></i></button></td>
   </tr>
@@ -982,7 +1073,7 @@ body { font-family: 'Open Sans', sans-serif; background-color: #f8f9fa; color: #
                       <div class="d-flex justify-content-end mt-2">
                         <button class="btn btn-secondary btn-sm me-2" title="Copy emails to clipboard" onclick="copyEmails('${c._id}')"><i class="bi bi-envelope"></i></button>
                         <button class="btn btn-secondary btn-sm me-2" title="Copy roster to clipboard" onclick="copyRoster('${c._id}')"><i class="bi bi-clipboard"></i></button>
-                        <button class="btn btn-secondary btn-sm" title="Export roster to CSV" onclick="exportToCSV('${c._id}', '${c.title.replace(/"/g, '\\"')}')"><i class="bi bi-download"></i></button>
+                        <button class="btn btn-secondary btn-sm" title="Export roster to CSV" onclick="exportToCSV('${c._id}')"><i class="bi bi-download"></i></button>
                       </div>
                     ` : '<p>No signups yet.</p>'}
                   </div>
@@ -993,7 +1084,26 @@ body { font-family: 'Open Sans', sans-serif; background-color: #f8f9fa; color: #
         </div>
         <div id="analytics-tab" class="tab-content">
           <h2>Analytics</h2>
-          <p>Coming soon...</p>
+          <p class="text-muted">Counts from the public site. Page views skip known bots and search crawlers.</p>
+          <div class="table-responsive">
+            <table class="table">
+              <thead><tr><th style="width: 55%">Activity</th><th class="text-end">Last 7 days</th><th class="text-end">Last 30 days</th><th class="text-end">All time</th></tr></thead>
+              <tbody>
+                ${analytics.summary.map(r => `<tr><td>${esc(r.name)}</td><td class="text-end">${r.d7}</td><td class="text-end">${r.d30}</td><td class="text-end">${r.all}</td></tr>`).join('')}
+              </tbody>
+            </table>
+          </div>
+          ${analytics.details.map(d => `
+          <h3 class="h5 mt-4">${esc(d.name)}</h3>
+          ${d.rows.length ? `
+          <div class="table-responsive">
+            <table class="table table-sm">
+              <thead><tr><th style="width: 55%"></th><th class="text-end">Last 7 days</th><th class="text-end">Last 30 days</th><th class="text-end">All time</th></tr></thead>
+              <tbody>
+                ${d.rows.map(r => `<tr><td>${esc(r.label || '(unknown)')}</td><td class="text-end">${r.d7}</td><td class="text-end">${r.d30}</td><td class="text-end">${r.all}</td></tr>`).join('')}
+              </tbody>
+            </table>
+          </div>` : '<p class="text-muted">None yet.</p>'}`).join('')}
         </div>
         <button onclick="saveData()" class="btn btn-primary mt-3"><i class="bi bi-save"></i> Save Changes</button>
         <a href="/" class="btn btn-secondary mt-3"><i class="bi bi-arrow-left-circle"></i> Go to Main</a>
@@ -1002,12 +1112,13 @@ body { font-family: 'Open Sans', sans-serif; background-color: #f8f9fa; color: #
       <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
       <script>
         var initialData = {
-          news: ${JSON.stringify(newsData)},
-          faq: ${JSON.stringify(faqData)},
-          forms: ${JSON.stringify(formsData)},
-          classes: ${JSON.stringify(classesData)},
-          alert: ${JSON.stringify(alertData)}
+          news: ${scriptJson(newsData)},
+          faq: ${scriptJson(faqData)},
+          forms: ${scriptJson(formsData)},
+          classes: ${scriptJson(classesData)},
+          alert: ${scriptJson(alertData)}
         };
+        var contentData = ${scriptJson(contentData)};
         var localData = JSON.parse(JSON.stringify(initialData));
         var editingRow = null; // Track currently editing row
         function updateTable(section) {
@@ -1112,8 +1223,10 @@ body { font-family: 'Open Sans', sans-serif; background-color: #f8f9fa; color: #
           var section = row.dataset.section;
           var index = parseInt(row.dataset.index);
           var item = localData[section][index];
-          cells[0].innerHTML = \`<input type="text" value="\${item.title}" class="form-control">\`;
-          cells[1].innerHTML = \`<input type="text" value="\${item.content}" class="form-control">\`;
+          cells[0].innerHTML = '<input type="text" class="form-control">';
+          cells[1].innerHTML = '<input type="text" class="form-control">';
+          cells[0].querySelector('input').value = item.title || '';
+          cells[1].querySelector('input').value = item.content || '';
           if (section === 'classes') {
             cells[2].innerHTML = \`<div class="form-check form-switch"><input class="form-check-input" type="checkbox" \${item.active ? 'checked' : ''}></div>\`;
             cells[3].innerHTML = \`\${new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(item.lastUpdated))}\`;
@@ -1353,10 +1466,12 @@ function copyRoster(classId) {
     alert('No roster entries');
   }
 }
-function exportToCSV(classId, title) {
+function exportToCSV(classId) {
   const cls = localData.classes.find(c => c._id === classId);
   if (cls && cls.roster.length > 0) {
-    const csv = ['First Name,Last Name,Email,Signup Date'].concat(cls.roster.map(r => \`"\${r.firstName}","\${r.lastName}","\${r.email}","\${new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(r.date))}"\`)).join('\\n');
+    const title = cls.title.replace(/[^\\w\\- ]+/g, '');
+    const q = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+    const csv = ['First Name,Last Name,Email,Signup Date'].concat(cls.roster.map(r => [r.firstName, r.lastName, r.email, new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(r.date))].map(q).join(','))).join('\\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -1368,11 +1483,124 @@ function exportToCSV(classId, title) {
     alert('No roster entries');
   }
 }
+        // Site Content tab: ordered lists of plain-text items
+        var CONTENT_SECTIONS = {
+          meetings: [['title', 'Meeting name', 'text'], ['content', 'Short description', 'text'], ['url', 'Calendly link', 'text'], ['audience', 'Shown under', 'audience']],
+          services: [['title', 'Title', 'text'], ['content', 'Description', 'textarea']],
+          links: [['title', 'Heading', 'text'], ['content', 'Details (one per line)', 'textarea']]
+        };
+        function contentField(field, value) {
+          var wrap = document.createElement('div');
+          wrap.className = 'mb-2';
+          var label = document.createElement('label');
+          label.className = 'form-label small mb-1';
+          label.textContent = field[1];
+          var input;
+          if (field[2] === 'textarea') {
+            input = document.createElement('textarea');
+            input.rows = 4;
+          } else if (field[2] === 'audience') {
+            input = document.createElement('select');
+            [['new', 'New clients'], ['existing', 'Existing clients']].forEach(function (o) {
+              var opt = document.createElement('option');
+              opt.value = o[0];
+              opt.textContent = o[1];
+              input.appendChild(opt);
+            });
+          } else {
+            input = document.createElement('input');
+            input.type = 'text';
+          }
+          input.className = field[2] === 'audience' ? 'form-select' : 'form-control';
+          input.dataset.field = field[0];
+          input.value = value || (field[2] === 'audience' ? 'existing' : '');
+          wrap.appendChild(label);
+          wrap.appendChild(input);
+          return wrap;
+        }
+        function contentButton(cls, icon, title, onClick) {
+          var b = document.createElement('button');
+          b.className = 'btn btn-sm me-1 ' + cls;
+          b.title = title;
+          b.innerHTML = '<i class="bi ' + icon + '"></i>';
+          b.onclick = onClick;
+          return b;
+        }
+        function readFields(card) {
+          var data = {};
+          card.querySelectorAll('[data-field]').forEach(function (el) { data[el.dataset.field] = el.value.trim(); });
+          return data;
+        }
+        function postJson(url, body) {
+          return fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+            .then(function (r) { if (!r.ok) throw new Error(); return r; });
+        }
+        function reloadOnContent() {
+          localStorage.setItem('savedTab', 'content');
+          location.reload();
+        }
+        function renderContent(section) {
+          var box = document.getElementById('content-' + section);
+          box.innerHTML = '';
+          var items = contentData[section];
+          items.forEach(function (item, i) {
+            var card = document.createElement('div');
+            card.className = 'card mb-2';
+            var body = document.createElement('div');
+            body.className = 'card-body';
+            CONTENT_SECTIONS[section].forEach(function (f) { body.appendChild(contentField(f, item[f[0]])); });
+            var actions = document.createElement('div');
+            actions.appendChild(contentButton('btn-success', 'bi-check-circle', 'Save', function () {
+              postJson('/update-item', { section: section, id: item._id, updateData: readFields(card) })
+                .then(function () { Object.assign(item, readFields(card)); alert('Saved!'); })
+                .catch(function () { alert('Error saving'); });
+            }));
+            if (i > 0) actions.appendChild(contentButton('btn-secondary', 'bi-arrow-up', 'Move up', function () { moveContent(section, i, -1); }));
+            if (i < items.length - 1) actions.appendChild(contentButton('btn-secondary', 'bi-arrow-down', 'Move down', function () { moveContent(section, i, 1); }));
+            actions.appendChild(contentButton('btn-danger', 'bi-trash', 'Delete', function () {
+              if (!confirm('Delete "' + (item.title || 'this item') + '"?')) return;
+              postJson('/delete-item', { section: section, id: item._id }).then(reloadOnContent).catch(function () { alert('Error deleting'); });
+            }));
+            body.appendChild(actions);
+            card.appendChild(body);
+            box.appendChild(card);
+          });
+          var add = document.createElement('div');
+          add.className = 'card mb-2 border-success';
+          var addBody = document.createElement('div');
+          addBody.className = 'card-body';
+          var heading = document.createElement('strong');
+          heading.textContent = 'Add new';
+          addBody.appendChild(heading);
+          CONTENT_SECTIONS[section].forEach(function (f) { addBody.appendChild(contentField(f, '')); });
+          addBody.appendChild(contentButton('btn-success', 'bi-plus-circle', 'Add', function () {
+            var newItem = readFields(add);
+            if (!newItem.title) { alert('Please fill in the first field.'); return; }
+            newItem.order = items.length;
+            postJson('/add-item', { section: section, newItem: newItem }).then(reloadOnContent).catch(function () { alert('Error adding'); });
+          }));
+          add.appendChild(addBody);
+          box.appendChild(add);
+        }
+        function moveContent(section, index, delta) {
+          var items = contentData[section];
+          var moved = items.splice(index, 1)[0];
+          items.splice(index + delta, 0, moved);
+          postJson('/reorder', { section: section, order: items.map(function (it) { return it._id; }) })
+            .then(function () { renderContent(section); })
+            .catch(function () { alert('Error reordering'); reloadOnContent(); });
+        }
+        function saveAbout() {
+          postJson('/save-setting', { key: 'about', value: document.getElementById('about-text').value })
+            .then(function () { alert('About text saved!'); })
+            .catch(function () { alert('Error saving'); });
+        }
         // Initialize tables
         updateTable('news');
         updateTable('faq');
         updateTable('forms');
         updateTable('classes');
+        Object.keys(CONTENT_SECTIONS).forEach(renderContent);
         var tooltipTriggerList = [].slice.call(document.querySelectorAll('[data-bs-toggle="tooltip"]'))
         var tooltipList = tooltipTriggerList.map(function (tooltipTriggerEl) {
           return new bootstrap.Tooltip(tooltipTriggerEl)
@@ -1380,7 +1608,6 @@ function exportToCSV(classId, title) {
         document.getElementById('alert-enable-title').addEventListener('change', updateAlertActive);
         document.getElementById('alert-enable-content').addEventListener('change', updateAlertActive);
         document.getElementById('alert-active').addEventListener('change', updateAlertActive);
-        document.getElementById('copyright-year').textContent = new Date().getFullYear();
 updateAlertActive();
         const savedTab = localStorage.getItem('savedTab');
         if (savedTab) {
@@ -1400,21 +1627,10 @@ updateAlertActive();
 // Add item endpoint
 app.post('/add-item', isAuthenticated, async (req, res) => {
   const { section, newItem } = req.body;
+  const model = MODELS[section];
+  // Forms are added through /upload-form with their file
+  if (!model || section === 'forms') return res.status(400).send('Invalid section');
   try {
-    let model;
-    switch (section) {
-      case 'news':
-        model = News;
-        break;
-      case 'faq':
-        model = Faq;
-        break;
-      case 'classes':
-        model = Class;
-        break;
-      default:
-        return res.status(400).send('Invalid section');
-    }
     const created = await model.create(newItem);
     console.log(`Added item to ${section}:`, created._id);
     res.send('OK');
@@ -1426,25 +1642,10 @@ app.post('/add-item', isAuthenticated, async (req, res) => {
 // Update item endpoint
 app.post('/update-item', isAuthenticated, async (req, res) => {
   const { section, id, updateData } = req.body;
+  const model = MODELS[section];
+  if (!model) return res.status(400).send('Invalid section');
   try {
-    let model;
-    switch (section) {
-      case 'news':
-        model = News;
-        break;
-      case 'faq':
-        model = Faq;
-        break;
-      case 'forms':
-        model = Form;
-        break;
-      case 'classes':
-        model = Class;
-        break;
-      default:
-        return res.status(400).send('Invalid section');
-    }
-    const updated = await model.findByIdAndUpdate(id, updateData, { new: true });
+    await model.findByIdAndUpdate(id, updateData, { new: true, runValidators: true });
     console.log(`Updated item in ${section}:`, id);
     res.send('OK');
   } catch (err) {
@@ -1455,37 +1656,24 @@ app.post('/update-item', isAuthenticated, async (req, res) => {
 // Delete item endpoint
 app.post('/delete-item', isAuthenticated, async (req, res) => {
   const { section, id } = req.body;
+  const model = MODELS[section];
+  if (!model) return res.status(400).send('Invalid section');
   try {
-    let model;
-    switch (section) {
-      case 'news':
-        model = News;
-        break;
-      case 'faq':
-        model = Faq;
-        break;
-      case 'forms':
-  model = Form;
-  const form = await Form.findById(id);
-  if (form && form.filename) {
-    const filePath = path.join(__dirname, 'uploads/forms', form.filename);
-    try {
-      if (fs.existsSync(filePath)) {
-        fs.unlinkSync(filePath);
-        console.log('Deleted file:', form.filename);
-      } else {
-        console.log('File not found for deletion:', form.filename);
-      }
-    } catch (unlinkErr) {
-      console.error('Error deleting file:', unlinkErr);
-    }
+    if (section === 'forms') {
+      const form = await Form.findById(id);
+      if (form && form.filename) {
+        const filePath = path.join(__dirname, 'uploads/forms', path.basename(form.filename));
+        try {
+          if (fs.existsSync(filePath)) {
+            fs.unlinkSync(filePath);
+            console.log('Deleted file:', form.filename);
+          } else {
+            console.log('File not found for deletion:', form.filename);
+          }
+        } catch (unlinkErr) {
+          console.error('Error deleting file:', unlinkErr);
         }
-        break;
-      case 'classes':
-        model = Class;
-        break;
-      default:
-        return res.status(400).send('Invalid section');
+      }
     }
     await model.findByIdAndDelete(id);
     console.log(`Deleted item from ${section}:`, id);
@@ -1495,36 +1683,73 @@ app.post('/delete-item', isAuthenticated, async (req, res) => {
     res.status(500).send('Error');
   }
 });
-// Reorder endpoint (for drag-drop)
+// Reorder endpoint. Only the Site Content lists store an order; News, FAQ, Forms and Classes are listed newest first.
 app.post('/reorder', isAuthenticated, async (req, res) => {
   const { section, order } = req.body;
+  if (!MODELS[section]) return res.status(400).send('Invalid section');
+  if (!ORDERED_SECTIONS.includes(section)) return res.send('OK');
+  if (!Array.isArray(order)) return res.status(400).send('Invalid order');
   try {
-    let model;
-    switch (section) {
-      case 'news':
-        model = News;
-        break;
-      case 'faq':
-        model = Faq;
-        break;
-      case 'forms':
-        model = Form;
-        break;
-      case 'classes':
-        model = Class;
-        break;
-      default:
-        return res.status(400).send('Invalid section');
-    }
-    // For simplicity, since no order field, we can add an order field to schema if needed, but for now assume client handles
-    // To properly reorder, add order: Number to schemas and update here
-    // For now, skip actual DB reorder as it's not persisted; client reloads anyway
+    await MODELS[section].bulkWrite(order.map((id, index) => ({
+      updateOne: { filter: { _id: id }, update: { $set: { order: index } } }
+    })));
     res.send('OK');
   } catch (err) {
     console.error('Error reordering:', err);
     res.status(500).send('Error');
   }
 });
+// Save a single text block (About page)
+app.post('/save-setting', isAuthenticated, async (req, res) => {
+  const { key, value } = req.body;
+  if (key !== 'about' || typeof value !== 'string') return res.status(400).send('Invalid setting');
+  try {
+    await Setting.updateOne({ key }, { $set: { value } }, { upsert: true });
+    console.log('Saved setting:', key);
+    res.send('OK');
+  } catch (err) {
+    console.error('Error saving setting:', err);
+    res.status(500).send('Error');
+  }
+});
+// Counts for the dashboard's Analytics tab
+async function getAnalytics() {
+  const names = {
+    page_view: 'Home page visits',
+    book_open: 'Book A Meeting window opened',
+    book_click: 'Meeting booking links clicked',
+    contact_submit: 'Contact form messages',
+    class_signup: 'Class signups',
+    form_download: 'Form download clicks'
+  };
+  const day = 24 * 60 * 60 * 1000;
+  const since7 = new Date(Date.now() - 7 * day);
+  const since30 = new Date(Date.now() - 30 * day);
+  let rows = [];
+  try {
+    rows = await Event.aggregate([
+      { $group: {
+        _id: { type: '$type', label: '$label' },
+        all: { $sum: 1 },
+        d30: { $sum: { $cond: [{ $gte: ['$at', since30] }, 1, 0] } },
+        d7: { $sum: { $cond: [{ $gte: ['$at', since7] }, 1, 0] } }
+      } }
+    ]);
+  } catch (err) {
+    console.error('Error loading analytics:', err);
+  }
+  const ofType = type => rows.filter(r => r._id.type === type);
+  const total = (list, key) => list.reduce((sum, r) => sum + r[key], 0);
+  const summary = Object.entries(names).map(([type, name]) => {
+    const list = ofType(type);
+    return { name, d7: total(list, 'd7'), d30: total(list, 'd30'), all: total(list, 'all') };
+  });
+  const details = ['book_click', 'form_download', 'class_signup'].map(type => ({
+    name: `${names[type]} by item`,
+    rows: ofType(type).map(r => ({ label: r._id.label, d7: r.d7, d30: r.d30, all: r.all })).sort((a, b) => b.all - a.all)
+  }));
+  return { summary, details };
+}
 // Save alert endpoint
 app.post('/save-alert', isAuthenticated, async (req, res) => {
   try {
@@ -1565,45 +1790,74 @@ app.post('/upload-form', isAuthenticated, (req, res) => {
     }
   });
 });
-// Delete file endpoint (called in delete-item for forms)
-app.post('/delete-file', isAuthenticated, (req, res) => {
-  const { filename } = req.body;
-  const filePath = path.join(__dirname, 'uploads/forms', filename);
-  if (fs.existsSync(filePath)) {
-    fs.unlinkSync(filePath);
-    console.log('Deleted file:', filename);
-  }
-  res.send('OK');
-});
 // Check verified endpoint
 app.get('/check-verified', (req, res) => {
   res.json({ verified: req.session.captchaVerified || req.session.authenticated });
 });
 // Verify CAPTCHA endpoint
-app.post('/verify-captcha', (req, res) => {
+app.post('/verify-captcha', async (req, res) => {
   const token = req.body.token;
-  const secret = '6LdrqpwrAAAAALl15L_kXI60l8IvkPgTlZtAOh_3'; // Replace with real
-  fetch(`https://www.google.com/recaptcha/api/siteverify?secret=${secret}&response=${token}`)
-    .then(res => res.json())
-    .then(data => {
-      if (data.success) {
-        req.session.captchaVerified = true;
-        res.send('OK');
-      } else {
-        res.status(400).send('CAPTCHA failed');
-      }
+  if (!token || !RECAPTCHA_SECRET) return res.status(400).send('CAPTCHA failed');
+  try {
+    const response = await fetch('https://www.google.com/recaptcha/api/siteverify', {
+      method: 'POST',
+      body: new URLSearchParams({ secret: RECAPTCHA_SECRET, response: token, remoteip: req.ip })
     });
+    const data = await response.json();
+    if (data.success) {
+      req.session.captchaVerified = true;
+      res.send('OK');
+    } else {
+      res.status(400).send('CAPTCHA failed');
+    }
+  } catch (err) {
+    console.error('CAPTCHA verification error:', err);
+    res.status(502).send('CAPTCHA check unavailable, please try again');
+  }
 });
+// Analytics pings from the public page
+app.post('/track', async (req, res) => {
+  const { type, label } = req.body || {};
+  if (!CLIENT_EVENTS.includes(type) || BOT_UA.test(req.get('user-agent') || '')) return res.status(204).end();
+  try {
+    await trackLimiter.consume(req.ip);
+  } catch (rejRes) {
+    return res.status(204).end();
+  }
+  recordEvent(type, typeof label === 'string' ? label : undefined);
+  res.status(204).end();
+});
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 // Signup endpoint
 app.post('/signup', async (req, res) => {
-  const { firstName, lastName, email, classId } = req.body;
+  const { classId } = req.body;
+  const firstName = String(req.body.firstName || '').trim().slice(0, 100);
+  const lastName = String(req.body.lastName || '').trim().slice(0, 100);
+  const email = String(req.body.email || '').trim().slice(0, 200);
+  if (!firstName || !lastName || !EMAIL_RE.test(email)) return res.status(400).send('Please enter your name and a valid email');
+  try {
+    await signupLimiter.consume(req.ip);
+  } catch (rejRes) {
+    return res.status(429).send('Too many signups. Try again later.');
+  }
   try {
     const classItem = await Class.findById(classId);
-    if (classItem) {
+    if (classItem && classItem.active) {
       classItem.roster.push({ firstName, lastName, email, date: new Date() });
       await classItem.save();
       console.log('Added signup to class:', classId);
+      recordEvent('class_signup', classItem.title);
       res.send('OK');
+      // Let the office know; a failed email doesn't undo the signup
+      getMailer().sendMail({
+        from: `"J&T Website" <${process.env.EMAIL_USER}>`,
+        to: NOTIFY_EMAIL,
+        replyTo: email,
+        subject: `Class signup: ${firstName} ${lastName} for ${classItem.title}`,
+        text: `${firstName} ${lastName} (${email}) signed up for "${classItem.title}".\nThe class now has ${classItem.roster.length} signup(s). See the roster in the dashboard.`,
+        html: `<p><strong>${esc(firstName)} ${esc(lastName)}</strong> (${esc(email)}) signed up for <strong>${esc(classItem.title)}</strong>.</p>
+               <p>The class now has ${classItem.roster.length} signup(s). See the roster in the dashboard.</p>`
+      }).catch(err => console.error('Error sending signup notification:', err));
     } else {
       res.status(404).send('Class not found');
     }
@@ -1614,32 +1868,38 @@ app.post('/signup', async (req, res) => {
 });
 // Send contact email
 app.post('/send-contact', upload.none(), async (req, res) => {
-  console.log('Received form data:', req.body);
-  const { firstName, lastName, email, phone, message } = req.body;
+  const field = (name, max) => String(req.body[name] || '').trim().slice(0, max);
+  const firstName = field('firstName', 100);
+  const lastName = field('lastName', 100);
+  const email = field('email', 200);
+  const phone = field('phone', 50);
+  const message = field('message', 5000);
   if (!firstName || !lastName || !email || !phone) {
-    console.log('Missing fields:', { firstName, lastName, email, phone });
+    console.log('Contact form missing fields');
     return res.status(400).send('Required fields missing');
   }
-  let transporter = nodemailer.createTransport({
-    service: 'gmail',
-    auth: {
-      user: process.env.EMAIL_USER,
-      pass: process.env.EMAIL_PASS
-    }
-  });
-  let mailOptions = {
-    from: email,
-    to: 'help@jandtaccounting.com',
+  if (!EMAIL_RE.test(email)) return res.status(400).send('Please enter a valid email address');
+  try {
+    await contactLimiter.consume(req.ip);
+  } catch (rejRes) {
+    return res.status(429).send('Too many messages. Please call us or try again later.');
+  }
+  // Sent from our own Gmail account (Gmail rejects or rewrites other senders); Reply goes to the visitor
+  const mailOptions = {
+    from: `"J&T Website" <${process.env.EMAIL_USER}>`,
+    to: NOTIFY_EMAIL,
+    replyTo: email,
     subject: `Contact from ${firstName} ${lastName}`,
     text: `Name: ${firstName} ${lastName}\nEmail: ${email}\nPhone: ${phone}\nMessage: ${message || 'No message provided'}`,
-    html: `<p><strong>Name:</strong> ${firstName} ${lastName}</p>
-           <p><strong>Email:</strong> ${email}</p>
-           <p><strong>Phone:</strong> ${phone}</p>
-           <p><strong>Message:</strong> ${message || 'No message provided'}</p>`
+    html: `<p><strong>Name:</strong> ${esc(firstName)} ${esc(lastName)}</p>
+           <p><strong>Email:</strong> ${esc(email)}</p>
+           <p><strong>Phone:</strong> ${esc(phone)}</p>
+           <p><strong>Message:</strong> ${esc(message || 'No message provided').replace(/\n/g, '<br>')}</p>`
   };
   try {
-    let info = await transporter.sendMail(mailOptions);
+    let info = await getMailer().sendMail(mailOptions);
     console.log('Email sent: ' + info.response);
+    recordEvent('contact_submit');
     res.send('OK');
   } catch (err) {
     console.error('Error sending email: ', err);

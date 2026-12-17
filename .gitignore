@@ -1,2 +1,6 @@
-.env\nnode_modules/
 .env
+node_modules/
+# Files uploaded through the dashboard live on the server, not in git
+uploads/forms/*
+!uploads/forms/.gitkeep
+invoice.csv

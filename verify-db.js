@@ -1,10 +1,7 @@
 require('dotenv').config();
 const mongoose = require('mongoose');
 
-mongoose.connect(process.env.MONGODB_URI, {
-  useNewUrlParser: true,
-  useUnifiedTopology: true
-}).then(async () => {
+mongoose.connect(process.env.MONGODB_URI).then(async () => {
   console.log('Connected to DB');
 
   const FaqSchema = new mongoose.Schema({ title: String, content: String, lastUpdated: Date });
