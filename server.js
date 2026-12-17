@@ -603,7 +603,7 @@ body { padding-top: 70px; }
             <div class="modal-body">
               ${newMeetings.length ? `<p class="mb-2"><strong>New clients</strong></p>${newMeetings.map(meetingOption).join('')}` : ''}
               ${existingMeetings.length ? `<p class="mt-3 mb-2"><strong>Existing clients</strong></p>${existingMeetings.map(meetingOption).join('')}` : ''}
-              <p class="mt-3 mb-0 text-muted" style="font-size: 0.9rem;">Prefer to call? 951-409-3081</p>
+              <p class="mt-3 mb-0 text-muted" style="font-size: 0.9rem;">Prefer to call? 435-233-2925 (Inside Utah) or 951-409-3081 (Nationwide)</p>
             </div>
           </div>
         </div>
